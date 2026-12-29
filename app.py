@@ -137,8 +137,9 @@ with tab_overview:
             },
             color_continuous_scale="Viridis",
             size_max=22,
-            zoom=9.2,
-            map_style="open-street-map",
+            center={"lat": filtered["lat"].mean(), "lon": filtered["lon"].mean()},
+            zoom=9.0,
+            map_style="carto-darkmatter",
         )
         fig_map.update_layout(margin=dict(l=0, r=0, t=0, b=0), height=460)
         st.plotly_chart(fig_map, use_container_width=True)
