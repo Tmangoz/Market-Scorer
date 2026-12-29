@@ -119,7 +119,7 @@ with tab_overview:
     col_map, col_chart = st.columns([1.3, 1])
     with col_map:
         st.subheader("Interactive Market Map")
-       fig_map = px.scatter_map(
+           fig_map = px.scatter_map(
             filtered,
             lat="lat",
             lon="lon",
