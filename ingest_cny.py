@@ -117,4 +117,58 @@ def build_scored_dataset() -> pd.DataFrame:
 
     df["vacancy_rate_pct"] = (df["vacant_units"] / df["total_housing_units"] * 100).round(2)
     df["owner_occ_pct"] = (
-        df["owner_occ_units"] / (df["owner_occ_units"] + df["renter_occ_units"]) * 10
+        df["owner_occ_units"] / (df["owner_occ_units"] + df["renter_occ_units"]) * 100
+    ).round(2)
+    df["gross_rent_yield_pct"] = ((df["median_gross_rent"] * 12) / df["median_home_value"] * 100).round(2)
+    df["price_to_income"] = (df["median_home_value"] / df["median_income"]).round(2)
+
+    s_prox = min_max(df["dist_to_clay_miles"], invert=True)
+    s_yield = min_max(df["gross_rent_yield_pct"], invert=False)
+    s_afford = min_max(df["price_to_income"], invert=True)
+    s_tight = min_max(df["vacancy_rate_pct"], invert=True)
+    s_inc = min_max(df["median_income"], invert=False)
+
+    df["micron_growth_score"] = (
+        0.30 * s_prox + 0.25 * s_yield + 0.20 * s_afford + 0.15 * s_tight + 0.10 * s_inc
+    ).round(2)
+
+    cols = [
+        "zip_code", "county_name", "town_label", "acs_year",
+        "total_pop", "median_income", "median_home_value", "median_gross_rent",
+        "total_housing_units", "vacant_units", "owner_occ_units", "renter_occ_units",
+        "vacancy_rate_pct", "owner_occ_pct", "gross_rent_yield_pct",
+        "price_to_income", "dist_to_clay_miles", "micron_growth_score",
+    ]
+    return df[cols].sort_values("micron_growth_score", ascending=False).reset_index(drop=True)
+
+
+def upsert_to_postgres(df: pd.DataFrame, dsn: str) -> None:
+    import psycopg2
+    from psycopg2.extras import execute_values
+
+    cols = list(df.columns)
+    values = [tuple(None if pd.isna(v) else v for v in row) for row in df.itertuples(index=False, name=None)]
+    update_clause = ", ".join(f"{c} = EXCLUDED.{c}" for c in cols if c != "zip_code")
+    query = f"""
+        INSERT INTO cny_zip_metrics ({", ".join(cols)})
+        VALUES %s
+        ON CONFLICT (zip_code) DO UPDATE SET {update_clause}, updated_at = NOW();
+    """
+    with psycopg2.connect(dsn) as conn:
+        with conn.cursor() as cur:
+            execute_values(cur, query, values)
+        conn.commit()
+
+
+if __name__ == "__main__":
+    scored = build_scored_dataset()
+    scored.to_csv("cny_micron_scores.csv", index=False)
+    print(scored[["zip_code", "town_label", "median_home_value", "gross_rent_yield_pct",
+                  "dist_to_clay_miles", "micron_growth_score"]].head(15).to_string(index=False))
+
+    db_url = os.getenv("DATABASE_URL")
+    if db_url:
+        upsert_to_postgres(scored, db_url)
+        print("\nSynced to PostgreSQL.")
+    else:
+        print("\nSaved cny_micron_scores.csv (set DATABASE_URL to upsert into PostgreSQL).")
