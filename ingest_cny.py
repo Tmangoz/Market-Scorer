@@ -72,6 +72,10 @@ def _request_acs_year(zip_codes: list[str], yr: int, api_key: str) -> pd.DataFra
         "for": f"zip code tabulation area:{zips_str}",
         "key": api_key,
     }
+    # ACS 2019 and earlier require the parent state FIPS code (36 = New York)
+    if yr <= 2019:
+        params["in"] = "state:36"
+
     try:
         resp = requests.get(
             url,
@@ -176,11 +180,13 @@ def build_scored_dataset() -> pd.DataFrame:
         df["value_cagr_pct"] = calc_cagr(df["median_home_value"], df["base_home_value"], n_years)
         df["rent_cagr_pct"] = calc_cagr(df["median_gross_rent"], df["base_gross_rent"], n_years)
         df["income_cagr_pct"] = calc_cagr(df["median_income"], df["base_income"], n_years)
+        df["base_year"] = actual_base_yr
         df = df.drop(columns=["base_home_value", "base_gross_rent", "base_income"])
     else:
         df["value_cagr_pct"] = np.nan
         df["rent_cagr_pct"] = np.nan
         df["income_cagr_pct"] = np.nan
+        df["base_year"] = np.nan
 
     # Default composite score (recomputed dynamically by sliders in app.py)
     s_prox = min_max(df["dist_to_clay_miles"], invert=True)
@@ -194,7 +200,7 @@ def build_scored_dataset() -> pd.DataFrame:
     ).round(2)
 
     cols = [
-        "zip_code", "county_name", "town_label", "acs_year",
+        "zip_code", "county_name", "town_label", "acs_year", "base_year",
         "total_pop", "median_income", "median_home_value", "median_gross_rent",
         "total_housing_units", "vacant_units", "owner_occ_units", "renter_occ_units",
         "vacancy_rate_pct", "owner_occ_pct", "gross_rent_yield_pct",
