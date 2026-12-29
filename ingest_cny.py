@@ -40,7 +40,7 @@ CNY_ZIPS = {
 }
 
 ACS_YEAR = 2024
-BASE_YEAR = 2019  # 5-year historical comparison window
+BASE_YEAR = 2019  # Preferred baseline year for multi-year momentum
 
 CENSUS_VARS = {
     "B01003_001E": "total_pop",
@@ -72,12 +72,17 @@ def _request_acs_year(zip_codes: list[str], yr: int, api_key: str) -> pd.DataFra
         "for": f"zip code tabulation area:{zips_str}",
         "key": api_key,
     }
-    resp = requests.get(
-        url,
-        params=params,
-        headers={"User-Agent": "CNY-Market-Scorer/1.0"},
-        timeout=30,
-    )
+    try:
+        resp = requests.get(
+            url,
+            params=params,
+            headers={"User-Agent": "CNY-Market-Scorer/1.0"},
+            timeout=60,
+        )
+    except requests.exceptions.RequestException as exc:
+        print(f"ACS {yr} request failed ({type(exc).__name__}): {exc}")
+        return None
+
     content_type = resp.headers.get("Content-Type", "")
     if resp.status_code == 200 and "json" in content_type.lower() and resp.text.strip():
         rows = resp.json()
@@ -107,12 +112,16 @@ def fetch_census_acs(zip_codes: list[str], year: int = ACS_YEAR) -> tuple[pd.Dat
     if latest_df is None:
         raise RuntimeError("Could not fetch valid JSON from the Census ACS API (tried 2024, 2023, 2022).")
 
-    # Pull baseline historical year for multi-year momentum (CAGR)
-    base_df = _request_acs_year(zip_codes, BASE_YEAR, api_key)
-    if base_df is not None:
-        print(f"Loaded baseline ACS {BASE_YEAR} for momentum calculations.")
-    else:
-        print(f"Warning: Could not load baseline ACS {BASE_YEAR}; momentum columns will be blank.")
+    # Pull baseline historical year with fallback (2019 -> 2020 -> 2021)
+    base_df = None
+    for b_yr in (BASE_YEAR, 2020, 2021):
+        base_df = _request_acs_year(zip_codes, b_yr, api_key)
+        if base_df is not None:
+            print(f"Loaded baseline ACS {b_yr} for momentum calculations.")
+            break
+
+    if base_df is None:
+        print("Warning: Could not load a baseline ACS year (tried 2019, 2020, 2021); momentum columns will be blank.")
 
     return latest_df, base_df
 
@@ -151,10 +160,11 @@ def build_scored_dataset() -> pd.DataFrame:
     df["gross_rent_yield_pct"] = ((df["median_gross_rent"] * 12) / df["median_home_value"] * 100).round(2)
     df["price_to_income"] = (df["median_home_value"] / df["median_income"]).round(2)
 
-    # Multi-year momentum (CAGR vs. BASE_YEAR)
+    # Multi-year momentum (CAGR using whichever baseline year actually responded)
     if base_df is not None:
         latest_yr = int(df["acs_year"].iloc[0])
-        n_years = latest_yr - BASE_YEAR
+        actual_base_yr = int(base_df["acs_year"].iloc[0])
+        n_years = latest_yr - actual_base_yr
         base_sub = base_df[["zip_code", "median_home_value", "median_gross_rent", "median_income"]].rename(
             columns={
                 "median_home_value": "base_home_value",
