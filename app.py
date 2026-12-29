@@ -52,6 +52,8 @@ DEFAULT_TAX_RATES = {
     "13219": 2.95, "13224": 2.85,
 }
 
+CSV_PATH = os.path.join(os.path.dirname(__file__), "cny_micron_scores.csv")
+
 
 def min_max(series: pd.Series, invert: bool = False) -> pd.Series:
     s_min, s_max = series.min(), series.max()
@@ -72,40 +74,58 @@ def monthly_pi(loan_amount: float, annual_rate_pct: float, years: int = 30) -> f
 
 
 @st.cache_data(ttl=86400)
-def load_data(force_refresh: bool = False) -> pd.DataFrame:
-    csv_path = os.path.join(os.path.dirname(__file__), "cny_micron_scores.csv")
-    if force_refresh or not os.path.exists(csv_path):
+def load_data() -> pd.DataFrame:
+    needs_refresh = not os.path.exists(CSV_PATH)
+
+    if not needs_refresh:
+        df = pd.read_csv(CSV_PATH, dtype={"zip_code": str})
+        if "value_cagr_pct" not in df.columns or df["value_cagr_pct"].isna().all():
+            needs_refresh = True
+
+    if needs_refresh:
         df = build_scored_dataset()
         df["zip_code"] = df["zip_code"].astype(str)
-        df.to_csv(csv_path, index=False)
-    else:
-        df = pd.read_csv(csv_path, dtype={"zip_code": str})
-        if "value_cagr_pct" not in df.columns or df["value_cagr_pct"].isna().all():
-            df = build_scored_dataset()
-            df["zip_code"] = df["zip_code"].astype(str)
-            df.to_csv(csv_path, index=False)
+        df.to_csv(CSV_PATH, index=False)
 
     if "eff_tax_rate_pct" not in df.columns:
         df["eff_tax_rate_pct"] = df["zip_code"].map(lambda z: DEFAULT_TAX_RATES.get(z, 2.65))
+    for c in ("value_cagr_pct", "rent_cagr_pct", "income_cagr_pct", "base_year"):
+        if c not in df.columns:
+            df[c] = np.nan
 
     df["lat"] = df["zip_code"].map(lambda z: ZIP_COORDS.get(z, (43.05, -76.15))[0])
     df["lon"] = df["zip_code"].map(lambda z: ZIP_COORDS.get(z, (43.05, -76.15))[1])
     return df
 
 
+# Sidebar Force Refresh Button (runs before loading cached data)
 if st.sidebar.button("🔄 Refresh Census Data"):
-    csv_path = os.path.join(os.path.dirname(__file__), "cny_micron_scores.csv")
-    if os.path.exists(csv_path):
-        os.remove(csv_path)
-    st.cache_data.clear()
+    with st.spinner("Fetching fresh ACS 2024 + 2019 baseline from Census API..."):
+        if os.path.exists(CSV_PATH):
+            os.remove(CSV_PATH)
+        st.cache_data.clear()
+        fresh_df = build_scored_dataset()
+        fresh_df["zip_code"] = fresh_df["zip_code"].astype(str)
+        fresh_df.to_csv(CSV_PATH, index=False)
+    base_label = (
+        int(fresh_df["base_year"].iloc[0])
+        if "base_year" in fresh_df.columns and fresh_df["base_year"].notna().any()
+        else "None"
+    )
+    st.sidebar.success(
+        f"Updated! ACS {int(fresh_df['acs_year'].iloc[0])} (Baseline: {base_label})"
+    )
     st.rerun()
 
 df = load_data()
 
+acs_yr = int(df["acs_year"].iloc[0]) if "acs_year" in df.columns and df["acs_year"].notna().any() else "Latest"
+base_yr = int(df["base_year"].iloc[0]) if "base_year" in df.columns and df["base_year"].notna().any() else "N/A"
+
 st.title("CNY Market Scorer")
 st.caption(
-    "Open-data real estate & commute scoring across Onondaga and Oswego Counties "
-    "(U.S. Census ACS 5-Year + proximity to White Pine Commerce Park + 5-yr momentum + est. property taxes)."
+    f"Open-data real estate & commute scoring across Onondaga and Oswego Counties "
+    f"(U.S. Census ACS 5-Year: {base_yr} → {acs_yr} momentum + White Pine Commerce Park proximity + est. property taxes)."
 )
 
 # Sidebar Controls
@@ -190,7 +210,7 @@ with tab_overview:
             map_style="carto-darkmatter",
         )
         fig_map.update_layout(margin=dict(l=0, r=0, t=0, b=0), height=460)
-        st.plotly_chart(fig_map, use_container_width=True)
+        st.plotly_chart(fig_map, width="stretch")
 
     with col_chart:
         st.subheader("Top 12 ZIP Codes by Score")
@@ -206,7 +226,7 @@ with tab_overview:
             labels={"live_score": "Score (0-100)", "town_label": ""},
         )
         fig_bar.update_layout(margin=dict(l=0, r=10, t=10, b=0), height=460, showlegend=False)
-        st.plotly_chart(fig_bar, use_container_width=True)
+        st.plotly_chart(fig_bar, width="stretch")
 
     st.subheader("Full ZIP Code Breakdown")
     display_cols = [
@@ -218,7 +238,7 @@ with tab_overview:
     ]
     st.dataframe(
         filtered[display_cols],
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         column_config={
             "zip_code": "ZIP",
@@ -297,7 +317,7 @@ with tab_predict:
         line=dict(color="#94a3b8", dash="dash", width=1.5),
     )
     fig_scat.update_traces(marker=dict(size=12))
-    st.plotly_chart(fig_scat, use_container_width=True)
+    st.plotly_chart(fig_scat, width="stretch")
 
     st.subheader("Sleeper & Risk Rankings")
     pred_cols = [
@@ -307,7 +327,7 @@ with tab_predict:
     ]
     st.dataframe(
         pred_filtered[pred_cols],
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         column_config={
             "zip_code": "ZIP",
@@ -347,7 +367,6 @@ with tab_compare:
     if selected_zips:
         comp_df = filtered[filtered["zip_code"].isin(selected_zips)].copy()
 
-        # Metric Cards Row
         card_cols = st.columns(len(selected_zips))
         for col, z in zip(card_cols, selected_zips):
             r = comp_df[comp_df["zip_code"] == z].iloc[0]
@@ -360,7 +379,6 @@ with tab_compare:
                 st.metric("Est. Property Tax Rate", f"{r['eff_tax_rate_pct']:.2f}%")
                 st.metric("Distance to Clay", f"{r['dist_to_clay_miles']:.1f} mi")
 
-        # Radar Chart
         radar_cats = ["Micron Proximity", "Rent Yield", "Affordability", "Tight Vacancy", "Income"]
         fig_radar = go.Figure()
         for z in selected_zips:
@@ -379,7 +397,7 @@ with tab_compare:
             height=420,
             margin=dict(l=40, r=40, t=30, b=30),
         )
-        st.plotly_chart(fig_radar, use_container_width=True)
+        st.plotly_chart(fig_radar, width="stretch")
     else:
         st.info("Select at least one ZIP code above to compare.")
 
