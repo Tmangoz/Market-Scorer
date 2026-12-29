@@ -1,7 +1,9 @@
+import os
 import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.express as px
+from ingest_cny import build_scored_dataset
 from model import run_sleeper_model
 
 st.set_page_config(
@@ -48,9 +50,16 @@ def min_max(series: pd.Series, invert: bool = False) -> pd.Series:
     return (1.0 - norm) * 100.0 if invert else norm * 100.0
 
 
-@st.cache_data
+@st.cache_data(ttl=86400)
 def load_data() -> pd.DataFrame:
-    df = pd.read_csv("cny_micron_scores.csv", dtype={"zip_code": str})
+    csv_path = os.path.join(os.path.dirname(__file__), "cny_micron_scores.csv")
+    if os.path.exists(csv_path):
+        df = pd.read_csv(csv_path, dtype={"zip_code": str})
+    else:
+        df = build_scored_dataset()
+        df["zip_code"] = df["zip_code"].astype(str)
+        df.to_csv(csv_path, index=False)
+
     df["lat"] = df["zip_code"].map(lambda z: ZIP_COORDS.get(z, (43.05, -76.15))[0])
     df["lon"] = df["zip_code"].map(lambda z: ZIP_COORDS.get(z, (43.05, -76.15))[1])
     return df
@@ -255,5 +264,3 @@ with tab_predict:
 
     pred_csv = pred_filtered[pred_cols].to_csv(index=False).encode("utf-8")
     st.download_button("Download Predictions CSV", pred_csv, "cny_predictions_filtered.csv", "text/csv")
-csv_bytes = filtered[display_cols].to_csv(index=False).encode("utf-8")
-st.download_button("Download Filtered CSV", csv_bytes, "cny_market_scorer_filtered.csv", "text/csv")
