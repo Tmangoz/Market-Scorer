@@ -119,7 +119,7 @@ with tab_overview:
     col_map, col_chart = st.columns([1.3, 1])
     with col_map:
         st.subheader("Interactive Market Map")
-        fig_map = px.scatter_mapbox(
+       fig_map = px.scatter_map(
             filtered,
             lat="lat",
             lon="lon",
@@ -138,7 +138,7 @@ with tab_overview:
             color_continuous_scale="Viridis",
             size_max=22,
             zoom=9.2,
-            mapbox_style="open-street-map",
+            map_style="open-street-map",
         )
         fig_map.update_layout(margin=dict(l=0, r=0, t=0, b=0), height=460)
         st.plotly_chart(fig_map, use_container_width=True)
