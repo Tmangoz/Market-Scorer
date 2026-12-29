@@ -3,6 +3,7 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.express as px
+import plotly.graph_objects as go
 from ingest_cny import build_scored_dataset
 from model import run_sleeper_model
 
@@ -41,6 +42,16 @@ ZIP_COORDS = {
     "13224": (43.0376, -76.1016),
 }
 
+DEFAULT_TAX_RATES = {
+    "13041": 2.55, "13090": 2.65, "13088": 2.75, "13027": 2.50,
+    "13039": 2.45, "13029": 2.50, "13036": 2.35, "13135": 2.45,
+    "13069": 3.10, "13126": 2.85, "13031": 2.60, "13057": 2.70,
+    "13066": 2.55, "13104": 2.50, "13202": 2.85, "13203": 2.85,
+    "13204": 2.85, "13205": 2.85, "13206": 2.85, "13208": 2.85,
+    "13210": 2.85, "13212": 2.65, "13214": 2.75, "13215": 2.60,
+    "13219": 2.95, "13224": 2.85,
+}
+
 
 def min_max(series: pd.Series, invert: bool = False) -> pd.Series:
     s_min, s_max = series.min(), series.max()
@@ -50,11 +61,27 @@ def min_max(series: pd.Series, invert: bool = False) -> pd.Series:
     return (1.0 - norm) * 100.0 if invert else norm * 100.0
 
 
+def monthly_pi(loan_amount: float, annual_rate_pct: float, years: int = 30) -> float:
+    if loan_amount <= 0:
+        return 0.0
+    r = (annual_rate_pct / 100.0) / 12.0
+    n = years * 12
+    if r == 0:
+        return loan_amount / n
+    return loan_amount * (r * (1 + r) ** n) / ((1 + r) ** n - 1)
+
+
 @st.cache_data(ttl=86400)
 def load_data() -> pd.DataFrame:
     csv_path = os.path.join(os.path.dirname(__file__), "cny_micron_scores.csv")
     if os.path.exists(csv_path):
         df = pd.read_csv(csv_path, dtype={"zip_code": str})
+        # Backfill new columns if reading an older cached CSV
+        if "eff_tax_rate_pct" not in df.columns:
+            df["eff_tax_rate_pct"] = df["zip_code"].map(lambda z: DEFAULT_TAX_RATES.get(z, 2.65))
+        for c in ("value_cagr_pct", "rent_cagr_pct", "income_cagr_pct"):
+            if c not in df.columns:
+                df[c] = np.nan
     else:
         df = build_scored_dataset()
         df["zip_code"] = df["zip_code"].astype(str)
@@ -70,7 +97,7 @@ df = load_data()
 st.title("CNY Market Scorer")
 st.caption(
     "Open-data real estate & commute scoring across Onondaga and Oswego Counties "
-    "(U.S. Census 2020–2024 ACS 5-Year + proximity to White Pine Commerce Park)."
+    "(U.S. Census ACS 5-Year + proximity to White Pine Commerce Park + 5-yr momentum + est. property taxes)."
 )
 
 # Sidebar Controls
@@ -97,17 +124,29 @@ if filtered.empty:
     st.warning("No ZIP codes match your filters. Widen the distance or county selection.")
     st.stop()
 
+# Normalized sub-scores (also reused for Radar chart)
+filtered["s_prox"] = min_max(filtered["dist_to_clay_miles"], invert=True)
+filtered["s_yield"] = min_max(filtered["gross_rent_yield_pct"], invert=False)
+filtered["s_afford"] = min_max(filtered["price_to_income"], invert=True)
+filtered["s_tight"] = min_max(filtered["vacancy_rate_pct"], invert=True)
+filtered["s_inc"] = min_max(filtered["median_income"], invert=False)
+
 filtered["live_score"] = (
-    (w_prox / total_w) * min_max(filtered["dist_to_clay_miles"], invert=True)
-    + (w_yield / total_w) * min_max(filtered["gross_rent_yield_pct"], invert=False)
-    + (w_afford / total_w) * min_max(filtered["price_to_income"], invert=True)
-    + (w_tight / total_w) * min_max(filtered["vacancy_rate_pct"], invert=True)
-    + (w_inc / total_w) * min_max(filtered["median_income"], invert=False)
+    (w_prox / total_w) * filtered["s_prox"]
+    + (w_yield / total_w) * filtered["s_yield"]
+    + (w_afford / total_w) * filtered["s_afford"]
+    + (w_tight / total_w) * filtered["s_tight"]
+    + (w_inc / total_w) * filtered["s_inc"]
 ).round(1)
 filtered = filtered.sort_values("live_score", ascending=False).reset_index(drop=True)
 
-tab_overview, tab_predict = st.tabs(["Market Overview", "Predictions & Sleepers"])
+tab_overview, tab_predict, tab_compare = st.tabs(
+    ["Market Overview", "Predictions & Sleepers", "Compare & Cash Flow"]
+)
 
+# ---------------------------------------------------------
+# TAB 1: MARKET OVERVIEW
+# ---------------------------------------------------------
 with tab_overview:
     top_zip = filtered.iloc[0]
     c1, c2, c3, c4 = st.columns(4)
@@ -131,6 +170,7 @@ with tab_overview:
                 "median_home_value": ":$,.0f",
                 "median_gross_rent": ":$,.0f",
                 "gross_rent_yield_pct": ":.2f%",
+                "eff_tax_rate_pct": ":.2f%",
                 "dist_to_clay_miles": ":.1f",
                 "lat": False,
                 "lon": False,
@@ -164,7 +204,9 @@ with tab_overview:
     display_cols = [
         "zip_code", "town_label", "county_name", "live_score",
         "dist_to_clay_miles", "median_home_value", "median_gross_rent",
-        "gross_rent_yield_pct", "vacancy_rate_pct", "price_to_income", "median_income",
+        "gross_rent_yield_pct", "eff_tax_rate_pct",
+        "value_cagr_pct", "rent_cagr_pct",
+        "vacancy_rate_pct", "price_to_income", "median_income",
     ]
     st.dataframe(
         filtered[display_cols],
@@ -179,12 +221,18 @@ with tab_overview:
             "median_home_value": st.column_config.NumberColumn("Median Home Value", format="$%d"),
             "median_gross_rent": st.column_config.NumberColumn("Median Rent", format="$%d"),
             "gross_rent_yield_pct": st.column_config.NumberColumn("Gross Yield", format="%.2f%%"),
+            "eff_tax_rate_pct": st.column_config.NumberColumn("Est. Tax Rate", format="%.2f%%"),
+            "value_cagr_pct": st.column_config.NumberColumn("5yr Value/yr", format="%.1f%%"),
+            "rent_cagr_pct": st.column_config.NumberColumn("5yr Rent/yr", format="%.1f%%"),
             "vacancy_rate_pct": st.column_config.NumberColumn("Vacancy", format="%.1f%%"),
             "price_to_income": st.column_config.NumberColumn("Price/Income", format="%.2fx"),
             "median_income": st.column_config.NumberColumn("Median Income", format="$%d"),
         },
     )
 
+# ---------------------------------------------------------
+# TAB 2: PREDICTIONS & SLEEPERS
+# ---------------------------------------------------------
 with tab_predict:
     st.subheader("Ridge Regression Sleeper Finder")
     st.write(
@@ -207,7 +255,6 @@ with tab_predict:
     m3.metric("Model R² (Fit)", f"{meta['r2_score']:.3f}")
     m4.metric("RidgeCV Alpha", f"{meta['alpha']:.2f}")
 
-    # Actual vs Predicted Scatter Plot
     color_map = {
         "Sleeper (Undervalued)": "#16a34a",
         "Fair Value": "#64748b",
@@ -223,6 +270,8 @@ with tab_predict:
         hover_data={
             "zip_code": True,
             "residual_pct": ":.1f%",
+            "value_cagr_pct": ":.1f%",
+            "rent_cagr_pct": ":.1f%",
             "key_drivers": True,
             "market_signal": False,
         },
@@ -245,7 +294,8 @@ with tab_predict:
     st.subheader("Sleeper & Risk Rankings")
     pred_cols = [
         "zip_code", "town_label", "market_signal", "median_home_value",
-        "predicted_fair_value", "residual_pct", "dist_to_clay_miles", "key_drivers",
+        "predicted_fair_value", "residual_pct", "value_cagr_pct", "rent_cagr_pct",
+        "dist_to_clay_miles", "key_drivers",
     ]
     st.dataframe(
         pred_filtered[pred_cols],
@@ -258,6 +308,8 @@ with tab_predict:
             "median_home_value": st.column_config.NumberColumn("Actual Value", format="$%d"),
             "predicted_fair_value": st.column_config.NumberColumn("Predicted Fair Value", format="$%d"),
             "residual_pct": st.column_config.NumberColumn("Gap vs Fair (%)", format="%.1f%%"),
+            "value_cagr_pct": st.column_config.NumberColumn("5yr Value/yr", format="%.1f%%"),
+            "rent_cagr_pct": st.column_config.NumberColumn("5yr Rent/yr", format="%.1f%%"),
             "dist_to_clay_miles": st.column_config.NumberColumn("Miles to Clay", format="%.1f mi"),
             "key_drivers": "Top Model Drivers",
         },
@@ -265,3 +317,119 @@ with tab_predict:
 
     pred_csv = pred_filtered[pred_cols].to_csv(index=False).encode("utf-8")
     st.download_button("Download Predictions CSV", pred_csv, "cny_predictions_filtered.csv", "text/csv")
+
+# ---------------------------------------------------------
+# TAB 3: COMPARE ZIPS & CASH-FLOW ESTIMATOR
+# ---------------------------------------------------------
+with tab_compare:
+    st.subheader("Side-by-Side ZIP Code Comparator")
+    zip_labels = {
+        row["zip_code"]: f"{row['zip_code']} — {row['town_label']}"
+        for _, row in filtered.iterrows()
+    }
+    default_picks = list(filtered["zip_code"].head(3))
+    selected_zips = st.multiselect(
+        "Pick 2 to 3 ZIP codes to compare",
+        options=list(zip_labels.keys()),
+        default=default_picks,
+        format_func=lambda z: zip_labels[z],
+        max_selections=3,
+    )
+
+    if selected_zips:
+        comp_df = filtered[filtered["zip_code"].isin(selected_zips)].copy()
+
+        # Metric Cards Row
+        card_cols = st.columns(len(selected_zips))
+        for col, z in zip(card_cols, selected_zips):
+            r = comp_df[comp_df["zip_code"] == z].iloc[0]
+            with col:
+                st.markdown(f"**{r['zip_code']} ({r['town_label']})**")
+                st.metric("Score", f"{r['live_score']:.1f}")
+                st.metric("Median Home Value", f"${r['median_home_value']:,.0f}")
+                st.metric("Median Rent", f"${r['median_gross_rent']:,.0f}/mo")
+                st.metric("Gross Yield", f"{r['gross_rent_yield_pct']:.2f}%")
+                st.metric("Est. Property Tax Rate", f"{r['eff_tax_rate_pct']:.2f}%")
+                st.metric("Distance to Clay", f"{r['dist_to_clay_miles']:.1f} mi")
+
+        # Radar Chart
+        radar_cats = ["Micron Proximity", "Rent Yield", "Affordability", "Tight Vacancy", "Income"]
+        fig_radar = go.Figure()
+        for z in selected_zips:
+            r = comp_df[comp_df["zip_code"] == z].iloc[0]
+            vals = [r["s_prox"], r["s_yield"], r["s_afford"], r["s_tight"], r["s_inc"], r["s_prox"]]
+            fig_radar.add_trace(
+                go.Scatterpolar(
+                    r=vals,
+                    theta=radar_cats + [radar_cats[0]],
+                    fill="toself",
+                    name=f"{r['zip_code']} ({r['town_label']})",
+                )
+            )
+        fig_radar.update_layout(
+            polar=dict(radialaxis=dict(visible=True, range=[0, 100])),
+            height=420,
+            margin=dict(l=40, r=40, t=30, b=30),
+        )
+        st.plotly_chart(fig_radar, use_container_width=True)
+    else:
+        st.info("Select at least one ZIP code above to compare.")
+
+    st.divider()
+    st.subheader("Mortgage & Cash-Flow Estimator")
+    calc_zip = st.selectbox(
+        "Select ZIP Code for Estimate",
+        options=list(zip_labels.keys()),
+        format_func=lambda z: zip_labels[z],
+    )
+    row = filtered[filtered["zip_code"] == calc_zip].iloc[0]
+
+    i1, i2, i3, i4 = st.columns(4)
+    purchase_price = i1.number_input(
+        "Purchase Price ($)",
+        min_value=25000,
+        max_value=1500000,
+        value=int(row["median_home_value"]),
+        step=5000,
+    )
+    down_pct = i2.slider("Down Payment (%)", 3, 50, 20)
+    rate_pct = i3.number_input("Interest Rate (%)", min_value=2.0, max_value=12.0, value=6.85, step=0.05)
+    tax_rate = i4.number_input(
+        "Est. Property Tax Rate (%)",
+        min_value=0.5,
+        max_value=5.0,
+        value=float(row["eff_tax_rate_pct"]),
+        step=0.05,
+    )
+
+    m_col1, m_col2, m_col3 = st.columns(3)
+    monthly_rent = m_col1.number_input(
+        "Expected Monthly Rent ($)",
+        min_value=300,
+        max_value=10000,
+        value=int(row["median_gross_rent"]),
+        step=50,
+    )
+    monthly_ins = m_col2.number_input("Insurance ($/mo)", min_value=25, max_value=500, value=120, step=10)
+    maint_pct = m_col3.slider("Vacancy + Maintenance (% of Rent)", 0, 25, 10)
+
+    loan = purchase_price * (1.0 - down_pct / 100.0)
+    p_and_i = monthly_pi(loan, rate_pct, 30)
+    monthly_tax = (purchase_price * (tax_rate / 100.0)) / 12.0
+    total_piti = p_and_i + monthly_tax + monthly_ins
+    maint_reserve = monthly_rent * (maint_pct / 100.0)
+    monthly_cash_flow = monthly_rent - total_piti - maint_reserve
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Monthly P&I", f"${p_and_i:,.0f}")
+    k2.metric("Monthly Taxes + Ins.", f"${(monthly_tax + monthly_ins):,.0f}")
+    k3.metric("Total Monthly PITI", f"${total_piti:,.0f}")
+    k4.metric(
+        "Est. Monthly Cash Flow",
+        f"${monthly_cash_flow:,.0f}/mo",
+        delta="Positive" if monthly_cash_flow >= 0 else "Negative",
+    )
+    st.caption(
+        "Estimates assume a 30-year fixed loan and omit PMI (typically applies if down payment < 20%) "
+        "and closing costs. Verify exact town/school district tax bills before making an offer."
+    )
