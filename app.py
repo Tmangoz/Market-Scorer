@@ -1,6 +1,8 @@
 import streamlit as st
 import pandas as pd
+import numpy as np
 import plotly.express as px
+from model import run_sleeper_model
 
 st.set_page_config(
     page_title="CNY Market Scorer",
@@ -59,7 +61,7 @@ df = load_data()
 st.title("CNY Market Scorer")
 st.caption(
     "Open-data real estate & commute scoring across Onondaga and Oswego Counties "
-    "(U.S. Census ACS 5-Year + proximity to White Pine Commerce Park)."
+    "(U.S. Census 2020–2024 ACS 5-Year + proximity to White Pine Commerce Park)."
 )
 
 # Sidebar Controls
@@ -78,7 +80,6 @@ w_yield = st.sidebar.slider("Gross Rent Yield", 0, 100, 25)
 w_afford = st.sidebar.slider("Affordability (Price / Income)", 0, 100, 20)
 w_tight = st.sidebar.slider("Tight Vacancy", 0, 100, 15)
 w_inc = st.sidebar.slider("Median Income", 0, 100, 10)
-
 total_w = max(w_prox + w_yield + w_afford + w_tight + w_inc, 1)
 
 filtered = df[(df["county_name"].isin(counties)) & (df["dist_to_clay_miles"] <= max_miles)].copy()
@@ -94,87 +95,165 @@ filtered["live_score"] = (
     + (w_tight / total_w) * min_max(filtered["vacancy_rate_pct"], invert=True)
     + (w_inc / total_w) * min_max(filtered["median_income"], invert=False)
 ).round(1)
-
 filtered = filtered.sort_values("live_score", ascending=False).reset_index(drop=True)
 
-# Top KPI Cards
-top_zip = filtered.iloc[0]
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Top Ranked ZIP", f"{top_zip['zip_code']} ({top_zip['town_label']})", f"Score: {top_zip['live_score']}")
-c2.metric("ZIPs Shown", len(filtered))
-c3.metric("Avg Median Home Value", f"${filtered['median_home_value'].mean():,.0f}")
-c4.metric("Avg Gross Rent Yield", f"{filtered['gross_rent_yield_pct'].mean():.2f}%")
+tab_overview, tab_predict = st.tabs(["Market Overview", "Predictions & Sleepers"])
 
-# Map + Bar Chart Layout
-col_map, col_chart = st.columns([1.3, 1])
+with tab_overview:
+    top_zip = filtered.iloc[0]
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Top Ranked ZIP", f"{top_zip['zip_code']} ({top_zip['town_label']})", f"Score: {top_zip['live_score']}")
+    c2.metric("ZIPs Shown", len(filtered))
+    c3.metric("Avg Median Home Value", f"${filtered['median_home_value'].mean():,.0f}")
+    c4.metric("Avg Gross Rent Yield", f"{filtered['gross_rent_yield_pct'].mean():.2f}%")
 
-with col_map:
-    st.subheader("Interactive Market Map")
-    fig_map = px.scatter_mapbox(
-        filtered,
-        lat="lat",
-        lon="lon",
-        color="live_score",
-        size="live_score",
+    col_map, col_chart = st.columns([1.3, 1])
+    with col_map:
+        st.subheader("Interactive Market Map")
+        fig_map = px.scatter_mapbox(
+            filtered,
+            lat="lat",
+            lon="lon",
+            color="live_score",
+            size="live_score",
+            hover_name="town_label",
+            hover_data={
+                "zip_code": True,
+                "median_home_value": ":$,.0f",
+                "median_gross_rent": ":$,.0f",
+                "gross_rent_yield_pct": ":.2f%",
+                "dist_to_clay_miles": ":.1f",
+                "lat": False,
+                "lon": False,
+            },
+            color_continuous_scale="Viridis",
+            size_max=22,
+            zoom=9.2,
+            mapbox_style="open-street-map",
+        )
+        fig_map.update_layout(margin=dict(l=0, r=0, t=0, b=0), height=460)
+        st.plotly_chart(fig_map, use_container_width=True)
+
+    with col_chart:
+        st.subheader("Top 12 ZIP Codes by Score")
+        top12 = filtered.head(12).sort_values("live_score", ascending=True)
+        fig_bar = px.bar(
+            top12,
+            x="live_score",
+            y="town_label",
+            orientation="h",
+            color="live_score",
+            color_continuous_scale="Viridis",
+            text="live_score",
+            labels={"live_score": "Score (0-100)", "town_label": ""},
+        )
+        fig_bar.update_layout(margin=dict(l=0, r=10, t=10, b=0), height=460, showlegend=False)
+        st.plotly_chart(fig_bar, use_container_width=True)
+
+    st.subheader("Full ZIP Code Breakdown")
+    display_cols = [
+        "zip_code", "town_label", "county_name", "live_score",
+        "dist_to_clay_miles", "median_home_value", "median_gross_rent",
+        "gross_rent_yield_pct", "vacancy_rate_pct", "price_to_income", "median_income",
+    ]
+    st.dataframe(
+        filtered[display_cols],
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "zip_code": "ZIP",
+            "town_label": "Town / Neighborhood",
+            "county_name": "County",
+            "live_score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.1f"),
+            "dist_to_clay_miles": st.column_config.NumberColumn("Miles to Clay", format="%.1f mi"),
+            "median_home_value": st.column_config.NumberColumn("Median Home Value", format="$%d"),
+            "median_gross_rent": st.column_config.NumberColumn("Median Rent", format="$%d"),
+            "gross_rent_yield_pct": st.column_config.NumberColumn("Gross Yield", format="%.2f%%"),
+            "vacancy_rate_pct": st.column_config.NumberColumn("Vacancy", format="%.1f%%"),
+            "price_to_income": st.column_config.NumberColumn("Price/Income", format="%.2fx"),
+            "median_income": st.column_config.NumberColumn("Median Income", format="$%d"),
+        },
+    )
+
+with tab_predict:
+    st.subheader("Ridge Regression Sleeper Finder")
+    st.write(
+        "Compares each ZIP code's **actual median home value** against a **predicted fair value** "
+        "modeled from income, rent, vacancy, owner occupancy, and distance to the Clay Megafab. "
+        "ZIPs well **below** the diagonal line are undervalued sleeper candidates."
+    )
+
+    pred_df, meta = run_sleeper_model(df)
+    pred_filtered = pred_df[
+        (pred_df["county_name"].isin(counties)) & (pred_df["dist_to_clay_miles"] <= max_miles)
+    ].copy()
+
+    n_sleepers = int((pred_filtered["market_signal"] == "Sleeper (Undervalued)").sum())
+    n_overheated = int((pred_filtered["market_signal"] == "Overheated / Pullback Risk").sum())
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Sleeper Candidates", n_sleepers)
+    m2.metric("Overheated / Pullback Risk", n_overheated)
+    m3.metric("Model R² (Fit)", f"{meta['r2_score']:.3f}")
+    m4.metric("RidgeCV Alpha", f"{meta['alpha']:.2f}")
+
+    # Actual vs Predicted Scatter Plot
+    color_map = {
+        "Sleeper (Undervalued)": "#16a34a",
+        "Fair Value": "#64748b",
+        "Overheated / Pullback Risk": "#dc2626",
+    }
+    fig_scat = px.scatter(
+        pred_filtered,
+        x="predicted_fair_value",
+        y="median_home_value",
+        color="market_signal",
+        color_discrete_map=color_map,
         hover_name="town_label",
         hover_data={
             "zip_code": True,
-            "median_home_value": ":$,.0f",
-            "median_gross_rent": ":$,.0f",
-            "gross_rent_yield_pct": ":.2f%",
-            "dist_to_clay_miles": ":.1f",
-            "lat": False,
-            "lon": False,
+            "residual_pct": ":.1f%",
+            "key_drivers": True,
+            "market_signal": False,
         },
-        color_continuous_scale="Viridis",
-        size_max=22,
-        zoom=9.2,
-        mapbox_style="open-street-map",
+        labels={
+            "predicted_fair_value": "Predicted Fair Home Value ($)",
+            "median_home_value": "Actual Median Home Value ($)",
+            "market_signal": "Signal",
+        },
+        height=460,
     )
-    fig_map.update_layout(margin=dict(l=0, r=0, t=0, b=0), height=460)
-    st.plotly_chart(fig_map, use_container_width=True)
-
-with col_chart:
-    st.subheader("Top 12 ZIP Codes by Score")
-    top12 = filtered.head(12).sort_values("live_score", ascending=True)
-    fig_bar = px.bar(
-        top12,
-        x="live_score",
-        y="town_label",
-        orientation="h",
-        color="live_score",
-        color_continuous_scale="Viridis",
-        text="live_score",
-        labels={"live_score": "Score (0-100)", "town_label": ""},
+    min_val = min(pred_filtered["predicted_fair_value"].min(), pred_filtered["median_home_value"].min()) * 0.92
+    max_val = max(pred_filtered["predicted_fair_value"].max(), pred_filtered["median_home_value"].max()) * 1.05
+    fig_scat.add_shape(
+        type="line", x0=min_val, y0=min_val, x1=max_val, y1=max_val,
+        line=dict(color="#94a3b8", dash="dash", width=1.5),
     )
-    fig_bar.update_layout(margin=dict(l=0, r=10, t=10, b=0), height=460, showlegend=False)
-    st.plotly_chart(fig_bar, use_container_width=True)
+    fig_scat.update_traces(marker=dict(size=12))
+    st.plotly_chart(fig_scat, use_container_width=True)
 
-# Full Sortable Data Table
-st.subheader("Full ZIP Code Breakdown")
-display_cols = [
-    "zip_code", "town_label", "county_name", "live_score",
-    "dist_to_clay_miles", "median_home_value", "median_gross_rent",
-    "gross_rent_yield_pct", "vacancy_rate_pct", "price_to_income", "median_income",
-]
-st.dataframe(
-    filtered[display_cols],
-    use_container_width=True,
-    hide_index=True,
-    column_config={
-        "zip_code": "ZIP",
-        "town_label": "Town / Neighborhood",
-        "county_name": "County",
-        "live_score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.1f"),
-        "dist_to_clay_miles": st.column_config.NumberColumn("Miles to Clay", format="%.1f mi"),
-        "median_home_value": st.column_config.NumberColumn("Median Home Value", format="$%d"),
-        "median_gross_rent": st.column_config.NumberColumn("Median Rent", format="$%d"),
-        "gross_rent_yield_pct": st.column_config.NumberColumn("Gross Yield", format="%.2f%%"),
-        "vacancy_rate_pct": st.column_config.NumberColumn("Vacancy", format="%.1f%%"),
-        "price_to_income": st.column_config.NumberColumn("Price/Income", format="%.2fx"),
-        "median_income": st.column_config.NumberColumn("Median Income", format="$%d"),
-    },
-)
+    st.subheader("Sleeper & Risk Rankings")
+    pred_cols = [
+        "zip_code", "town_label", "market_signal", "median_home_value",
+        "predicted_fair_value", "residual_pct", "dist_to_clay_miles", "key_drivers",
+    ]
+    st.dataframe(
+        pred_filtered[pred_cols],
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "zip_code": "ZIP",
+            "town_label": "Town / Neighborhood",
+            "market_signal": "Signal",
+            "median_home_value": st.column_config.NumberColumn("Actual Value", format="$%d"),
+            "predicted_fair_value": st.column_config.NumberColumn("Predicted Fair Value", format="$%d"),
+            "residual_pct": st.column_config.NumberColumn("Gap vs Fair (%)", format="%.1f%%"),
+            "dist_to_clay_miles": st.column_config.NumberColumn("Miles to Clay", format="%.1f mi"),
+            "key_drivers": "Top Model Drivers",
+        },
+    )
 
+    pred_csv = pred_filtered[pred_cols].to_csv(index=False).encode("utf-8")
+    st.download_button("Download Predictions CSV", pred_csv, "cny_predictions_filtered.csv", "text/csv")
 csv_bytes = filtered[display_cols].to_csv(index=False).encode("utf-8")
 st.download_button("Download Filtered CSV", csv_bytes, "cny_market_scorer_filtered.csv", "text/csv")
