@@ -3,4 +3,5 @@ pandas
 numpy
 plotly
 requests
+scikit-learn
 psycopg2-binary
