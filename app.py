@@ -72,25 +72,33 @@ def monthly_pi(loan_amount: float, annual_rate_pct: float, years: int = 30) -> f
 
 
 @st.cache_data(ttl=86400)
-def load_data() -> pd.DataFrame:
+def load_data(force_refresh: bool = False) -> pd.DataFrame:
     csv_path = os.path.join(os.path.dirname(__file__), "cny_micron_scores.csv")
-    if os.path.exists(csv_path):
-        df = pd.read_csv(csv_path, dtype={"zip_code": str})
-        # Backfill new columns if reading an older cached CSV
-        if "eff_tax_rate_pct" not in df.columns:
-            df["eff_tax_rate_pct"] = df["zip_code"].map(lambda z: DEFAULT_TAX_RATES.get(z, 2.65))
-        for c in ("value_cagr_pct", "rent_cagr_pct", "income_cagr_pct"):
-            if c not in df.columns:
-                df[c] = np.nan
-    else:
+    if force_refresh or not os.path.exists(csv_path):
         df = build_scored_dataset()
         df["zip_code"] = df["zip_code"].astype(str)
         df.to_csv(csv_path, index=False)
+    else:
+        df = pd.read_csv(csv_path, dtype={"zip_code": str})
+        if "value_cagr_pct" not in df.columns or df["value_cagr_pct"].isna().all():
+            df = build_scored_dataset()
+            df["zip_code"] = df["zip_code"].astype(str)
+            df.to_csv(csv_path, index=False)
+
+    if "eff_tax_rate_pct" not in df.columns:
+        df["eff_tax_rate_pct"] = df["zip_code"].map(lambda z: DEFAULT_TAX_RATES.get(z, 2.65))
 
     df["lat"] = df["zip_code"].map(lambda z: ZIP_COORDS.get(z, (43.05, -76.15))[0])
     df["lon"] = df["zip_code"].map(lambda z: ZIP_COORDS.get(z, (43.05, -76.15))[1])
     return df
 
+
+if st.sidebar.button("🔄 Refresh Census Data"):
+    csv_path = os.path.join(os.path.dirname(__file__), "cny_micron_scores.csv")
+    if os.path.exists(csv_path):
+        os.remove(csv_path)
+    st.cache_data.clear()
+    st.rerun()
 
 df = load_data()
 
